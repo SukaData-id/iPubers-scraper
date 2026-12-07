@@ -38,6 +38,10 @@ PROXY_SOURCES = [
 ]
 
 
+class InvalidCredentialsError(RuntimeError):
+    """Raised when iPubers explicitly rejects the username/password."""
+
+
 def get_status_int(resp) -> int:
     """Safely extract integer HTTP status code across wreq-python versions."""
     s = getattr(resp, "status", None)
@@ -112,19 +116,36 @@ def probe_proxy(proxy_url: str) -> tuple[str | None, int, str]:
         return None, 0, type(e).__name__
 
 
-def find_working_indonesia_proxy(max_candidates: int, status_box) -> tuple[str, int]:
-    """Find the fastest working Indonesian proxy in parallel before logging in."""
+def find_working_indonesia_proxies(
+    max_candidates: int,
+    status_box,
+    target_count: int = 3,
+) -> list[tuple[str, int]]:
+    """
+    Find up to `target_count` working Indonesian proxies in parallel before logging in
+    so we have automatic backups if the first proxy drops mid-connect.
+    """
+    working: list[tuple[str, int]] = []
+    seen_urls: set[str] = set()
+
     cached = st.session_state.get("last_working_proxy")
     if cached:
         status_box.write("Mengecek proxy Indonesia terakhir yang aktif...")
         hit_url, latency_ms, _ = probe_proxy(cached)
         if hit_url:
-            return hit_url, latency_ms
-        st.session_state.pop("last_working_proxy", None)
+            working.append((hit_url, latency_ms))
+            seen_urls.add(hit_url)
+        else:
+            st.session_state.pop("last_working_proxy", None)
+
+    if len(working) >= target_count:
+        return working
 
     status_box.write("Mengambil daftar proxy Indonesia aktif...")
-    proxies = fetch_indonesia_proxies()
+    proxies = [p for p in fetch_indonesia_proxies() if p not in seen_urls]
     if not proxies:
+        if working:
+            return working
         raise RuntimeError("Gagal mengambil daftar proxy Indonesia. Coba lagi beberapa saat.")
 
     sample = random.sample(proxies, min(max_candidates, len(proxies)))
@@ -135,15 +156,30 @@ def find_working_indonesia_proxy(max_candidates: int, status_box) -> tuple[str, 
     reasons: Counter[str] = Counter()
     executor = ThreadPoolExecutor(max_workers=min(12, len(sample)))
     futures = [executor.submit(probe_proxy, p) for p in sample]
+    first_hit_time: float | None = time.monotonic() if working else None
+
     try:
         for fut in as_completed(futures):
             hit_url, latency_ms, reason = fut.result()
-            if hit_url is not None:
-                st.session_state["last_working_proxy"] = hit_url
-                return hit_url, latency_ms
-            reasons[reason] += 1
+            if hit_url is not None and hit_url not in seen_urls:
+                working.append((hit_url, latency_ms))
+                seen_urls.add(hit_url)
+                if first_hit_time is None:
+                    first_hit_time = time.monotonic()
+                if len(working) >= target_count:
+                    break
+            else:
+                reasons[reason] += 1
+
+            # Don't stall too long waiting for extra backups once we already have a working proxy
+            if first_hit_time is not None and (time.monotonic() - first_hit_time) >= 2.0:
+                break
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
+
+    if working:
+        working.sort(key=lambda item: item[1])
+        return working
 
     summary = ", ".join(f"{k}: {v}" for k, v in reasons.most_common(4))
     raise RuntimeError(
@@ -184,7 +220,9 @@ def login(client: Client, username: str, password: str) -> tuple[str, str]:
             if token:
                 nama_kios = (data.get("retailer") or {}).get("name") or username
                 return token, nama_kios
-            raise RuntimeError(body.get("statusDesc") or "Login gagal. Cek username/password.")
+            raise InvalidCredentialsError(
+                body.get("statusDesc") or "Login gagal. Cek username/password."
+            )
 
         resp.raise_for_status()
         raise RuntimeError(f"Respon login tidak dikenali (HTTP {get_status_int(resp)}).")
@@ -319,7 +357,7 @@ def run_export(
     status_box,
 ) -> tuple[str, dict[str, list[dict]]]:
     if proxy_mode == "Tanpa Proxy (Direct)":
-        selected_proxy = None
+        verified_proxies: list[tuple[str | None, int]] = [(None, 0)]
     elif proxy_mode == "Proxy Kustom":
         if not custom_proxy.strip():
             raise RuntimeError("Masukkan URL proxy kustom terlebih dahulu.")
@@ -327,24 +365,50 @@ def run_export(
         if "://" not in selected_proxy:
             selected_proxy = f"http://{selected_proxy}"
         status_box.write("Mengecek koneksi proxy kustom...")
-        hit_url, _, reason = probe_proxy(selected_proxy)
+        hit_url, latency_ms, reason = probe_proxy(selected_proxy)
         if not hit_url:
             raise RuntimeError(f"Proxy kustom gagal menjangkau iPubers ({reason}).")
+        verified_proxies = [(hit_url, latency_ms)]
     else:
-        selected_proxy, latency_ms = find_working_indonesia_proxy(max_candidates, status_box)
-        status_box.write(f"Proxy Indonesia aktif ditemukan ({latency_ms} ms).")
+        verified_proxies = find_working_indonesia_proxies(
+            max_candidates=max_candidates,
+            status_box=status_box,
+            target_count=3,
+        )
+        status_box.write(
+            f"Siap {len(verified_proxies)} proxy Indonesia aktif (tercepat {verified_proxies[0][1]} ms)."
+        )
 
-    status_box.write("Login ke iPubers (1 kali percobaan)...")
-    try:
-        with make_client(selected_proxy) as client:
-            token, nama_kios = login(client, username, password)
-            status_box.write(f"Berhasil login: **{nama_kios}**")
-            grouped = fetch_all(client, token, tahun, status_box)
-            return nama_kios, grouped
-    except Exception:
-        if proxy_mode == "Auto Proxy Indonesia (Gratis)":
-            st.session_state.pop("last_working_proxy", None)
-        raise
+    last_err: Exception | None = None
+    for idx, (proxy_url, latency_ms) in enumerate(verified_proxies, start=1):
+        label = (
+            "koneksi langsung"
+            if proxy_url is None
+            else f"proxy terverifikasi #{idx}/{len(verified_proxies)} ({latency_ms} ms)"
+        )
+        status_box.write(f"Login ke iPubers via {label}...")
+        try:
+            with make_client(proxy_url) as client:
+                token, nama_kios = login(client, username, password)
+                status_box.write(f"Berhasil login: **{nama_kios}**")
+                grouped = fetch_all(client, token, tahun, status_box)
+                if proxy_url is not None and proxy_mode == "Auto Proxy Indonesia (Gratis)":
+                    st.session_state["last_working_proxy"] = proxy_url
+                return nama_kios, grouped
+        except InvalidCredentialsError:
+            # Stop immediately if iPubers explicitly rejected the credentials
+            raise
+        except Exception as e:
+            last_err = e
+            if idx < len(verified_proxies):
+                status_box.write(
+                    f"↳ {label} putus/timeout ({type(e).__name__}), otomatis pindah ke proxy cadangan..."
+                )
+            continue
+
+    if proxy_mode == "Auto Proxy Indonesia (Gratis)":
+        st.session_state.pop("last_working_proxy", None)
+    raise RuntimeError(f"Semua proxy cadangan gagal/timeout. Error terakhir: {last_err}")
 
 
 # === UI ===
