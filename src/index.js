@@ -185,7 +185,7 @@ const HTML_PAGE = `<!DOCTYPE html>
     <p class="sub">Data login tidak disimpan—hanya dipakai sesaat untuk mengunduh Excel (sheet PADI &amp; JAGUNG terpisah).</p>
     <form id="f">
       <label>Username / Kode Kios</label>
-      <input id="u" placeholder="cth. RT0000102815" required />
+      <input id="u" placeholder="cth. RT0000000000" required />
       <label>Password iPubers</label>
       <input id="p" type="password" required />
       <label>Tahun Alokasi</label>
