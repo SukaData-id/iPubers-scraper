@@ -186,7 +186,7 @@ st.title("🌾 Export Alokasi iPubers ke Excel")
 st.caption("Login akun kios tidak disimpan di server—hanya dipakai sesaat untuk mengunduh data.")
 
 with st.form("login_form"):
-    username = st.text_input("Username / Kode Kios", placeholder="cth. RT0000102815")
+    username = st.text_input("Username / Kode Kios", placeholder="cth. RT0000000000")
     password = st.text_input("Password iPubers", type="password")
     tahun = st.number_input("Tahun Alokasi", min_value=2024, max_value=2030, value=2026, step=1)
     submitted = st.form_submit_button("Ambil Data & Buat Excel", use_container_width=True)
