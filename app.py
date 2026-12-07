@@ -1,5 +1,7 @@
 import io
+import random
 import time
+import urllib.request
 from collections import defaultdict
 from datetime import timedelta
 
@@ -7,7 +9,7 @@ import streamlit as st
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
-from wreq import Emulation
+from wreq import Emulation, Proxy
 from wreq.blocking import Client
 
 BASE_URL = "https://ipubers.pupuk-indonesia.com/webapi"
@@ -29,6 +31,59 @@ PUPUK_MAP = [
     ("ASZA", "ZA"),
 ]
 
+PROXY_SOURCES = [
+    "https://proxmint.com/api/free-proxies?country=ID&format=txt",
+    "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/ID/data.txt",
+]
+
+
+class InvalidCredentialsError(RuntimeError):
+    """Raised when iPubers explicitly rejects the username/password."""
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_indonesia_proxies() -> list[str]:
+    """Fetch fresh Indonesian proxy URLs from Proxmint & Proxifly (cached 5 min)."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    for url in PROXY_SOURCES:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "iPubers-Scraper/1.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                text = resp.read().decode("utf-8", errors="ignore")
+            for raw in text.splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or ":" not in line:
+                    continue
+                if "://" not in line:
+                    line = f"http://{line}"
+                scheme = line.split("://", 1)[0].lower()
+                if scheme not in ("http", "https", "socks5", "socks5h", "socks4"):
+                    continue
+                if line not in seen:
+                    seen.add(line)
+                    found.append(line)
+        except Exception:
+            continue
+
+    # Prioritize socks5 and http/https proxies (better HTTPS CONNECT support), shuffle within tiers
+    preferred = [p for p in found if p.startswith(("socks5://", "socks5h://", "https://", "http://"))]
+    fallback = [p for p in found if p.startswith("socks4://")]
+    random.shuffle(preferred)
+    random.shuffle(fallback)
+    return preferred + fallback
+
+
+def make_client(proxy_url: str | None) -> Client:
+    kwargs = {
+        "emulation": Emulation.OkHttp5,
+        "connect_timeout": timedelta(seconds=12),
+    }
+    if proxy_url:
+        kwargs["proxies"] = [Proxy.all(proxy_url)]
+    return Client(**kwargs)
+
 
 def login(client: Client, username: str, password: str) -> tuple[str, str]:
     payload = {
@@ -48,17 +103,28 @@ def login(client: Client, username: str, password: str) -> tuple[str, str]:
         f"{BASE_URL}/auth/v2/login",
         headers=headers,
         json=payload,
-        timeout=timedelta(seconds=30),
+        timeout=timedelta(seconds=20),
     ) as resp:
-        resp.raise_for_status()
-        body = resp.json()
+        # Try parsing JSON first so we don't retry bad credentials across proxies
+        body = None
+        try:
+            body = resp.json()
+        except Exception:
+            body = None
 
-    data = body.get("data") or {}
-    token = data.get("accessToken")
-    if not token:
-        raise RuntimeError(body.get("statusDesc") or "Login gagal. Cek username/password.")
-    nama_kios = (data.get("retailer") or {}).get("name") or username
-    return token, nama_kios
+        if isinstance(body, dict):
+            data = body.get("data") or {}
+            token = data.get("accessToken")
+            if token:
+                nama_kios = (data.get("retailer") or {}).get("name") or username
+                return token, nama_kios
+            if resp.status_code in (400, 401) or body.get("statusDesc"):
+                raise InvalidCredentialsError(
+                    body.get("statusDesc") or "Login gagal. Cek username/password."
+                )
+
+        resp.raise_for_status()
+        raise RuntimeError(f"Respon login tidak dikenali (HTTP {resp.status_code}).")
 
 
 def get_nik_prefixes(client: Client, headers: dict) -> tuple[list[str], int]:
@@ -180,6 +246,55 @@ def build_excel_bytes(grouped: dict[str, list[dict]]) -> bytes:
     return buf.getvalue()
 
 
+def run_export_with_proxy(
+    username: str,
+    password: str,
+    tahun: int,
+    proxy_mode: str,
+    custom_proxy: str,
+    max_attempts: int,
+    status_box,
+) -> tuple[str, dict[str, list[dict]]]:
+    if proxy_mode == "Tanpa Proxy (Direct)":
+        candidates: list[str | None] = [None]
+    elif proxy_mode == "Proxy Kustom":
+        if not custom_proxy.strip():
+            raise RuntimeError("Masukkan URL proxy kustom terlebih dahulu.")
+        p = custom_proxy.strip()
+        if "://" not in p:
+            p = f"http://{p}"
+        candidates = [p]
+    else:
+        status_box.write("Mengambil daftar proxy Indonesia aktif...")
+        proxies = fetch_indonesia_proxies()
+        if not proxies:
+            raise RuntimeError("Gagal mengambil daftar proxy Indonesia. Coba lagi beberapa saat.")
+        candidates = proxies[:max_attempts]
+        status_box.write(f"Ditemukan {len(proxies)} proxy Indonesia. Mencoba hingga {len(candidates)} proxy...")
+
+    last_err: Exception | None = None
+    for idx, proxy_url in enumerate(candidates, start=1):
+        label = "koneksi langsung" if proxy_url is None else f"proxy Indonesia #{idx}/{len(candidates)}"
+        status_box.write(f"Login ke iPubers via {label}...")
+        try:
+            with make_client(proxy_url) as client:
+                token, nama_kios = login(client, username, password)
+                status_box.write(f"Berhasil login: **{nama_kios}** (via {label})")
+                grouped = fetch_all(client, token, tahun, status_box)
+                return nama_kios, grouped
+        except InvalidCredentialsError:
+            raise
+        except Exception as e:
+            last_err = e
+            if len(candidates) > 1:
+                status_box.write(f"↳ {label} gagal ({type(e).__name__}), lanjut ke proxy berikutnya...")
+            continue
+
+    raise RuntimeError(
+        f"Semua {len(candidates)} percobaan gagal. Error terakhir: {last_err}"
+    )
+
+
 # === UI ===
 st.set_page_config(page_title="Export Alokasi iPubers", page_icon="🌾", layout="centered")
 st.title("🌾 Export Alokasi iPubers ke Excel")
@@ -189,6 +304,19 @@ with st.form("login_form"):
     username = st.text_input("Username / Kode Kios", placeholder="cth. RT0000000000")
     password = st.text_input("Password iPubers", type="password")
     tahun = st.number_input("Tahun Alokasi", min_value=2024, max_value=2030, value=2026, step=1)
+
+    with st.expander("Pengaturan Koneksi / Proxy (Opsional)"):
+        proxy_mode = st.radio(
+            "Mode Koneksi",
+            ["Auto Proxy Indonesia (Gratis)", "Proxy Kustom", "Tanpa Proxy (Direct)"],
+            index=0,
+        )
+        custom_proxy = st.text_input(
+            "Proxy Kustom (jika memilih Proxy Kustom)",
+            placeholder="cth. http://ip:port atau socks5://user:pass@ip:port",
+        )
+        max_attempts = st.slider("Maks. percobaan proxy otomatis", min_value=3, max_value=25, value=12)
+
     submitted = st.form_submit_button("Ambil Data & Buat Excel", use_container_width=True)
 
 if submitted:
@@ -197,14 +325,15 @@ if submitted:
     else:
         try:
             with st.status("Memproses...", expanded=True) as status:
-                with Client(
-                    emulation=Emulation.OkHttp5,
-                    connect_timeout=timedelta(seconds=15),
-                ) as client:
-                    status.write("Login ke iPubers...")
-                    token, nama_kios = login(client, username.strip(), password)
-                    status.write(f"Berhasil login: **{nama_kios}**")
-                    grouped = fetch_all(client, token, int(tahun), status)
+                nama_kios, grouped = run_export_with_proxy(
+                    username=username.strip(),
+                    password=password,
+                    tahun=int(tahun),
+                    proxy_mode=proxy_mode,
+                    custom_proxy=custom_proxy,
+                    max_attempts=max_attempts,
+                    status_box=status,
+                )
 
                 if not grouped:
                     status.update(label="Tidak ada data ditemukan.", state="error")
