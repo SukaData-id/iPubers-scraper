@@ -434,8 +434,8 @@ with st.form("login_form"):
         max_candidates = st.slider(
             "Jumlah proxy yang dicek paralel",
             min_value=5,
-            max_value=40,
-            value=20,
+            max_value=50,
+            value=50,
         )
 
     submitted = st.form_submit_button("Ambil Data & Buat Excel", use_container_width=True)
