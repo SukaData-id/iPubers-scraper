@@ -2,7 +2,7 @@ import io
 import random
 import time
 import urllib.request
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import timedelta
 
@@ -38,6 +38,16 @@ PROXY_SOURCES = [
 ]
 
 
+def get_status_int(resp) -> int:
+    """Safely extract integer HTTP status code across wreq-python versions."""
+    s = getattr(resp, "status", None)
+    if s is None:
+        s = getattr(resp, "status_code", 0)
+    if hasattr(s, "as_int"):
+        return int(s.as_int())
+    return int(s)
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_indonesia_proxies() -> list[str]:
     """Fetch fresh Indonesian proxy URLs from Proxmint & Proxifly (cached 5 min)."""
@@ -66,8 +76,6 @@ def fetch_indonesia_proxies() -> list[str]:
 
     preferred = [p for p in found if p.startswith(("socks5://", "socks5h://", "https://", "http://"))]
     fallback = [p for p in found if p.startswith("socks4://")]
-    random.shuffle(preferred)
-    random.shuffle(fallback)
     return preferred + fallback
 
 
@@ -81,26 +89,27 @@ def make_client(proxy_url: str | None, connect_timeout_sec: int = 12) -> Client:
     return Client(**kwargs)
 
 
-def probe_proxy(proxy_url: str) -> tuple[str, int] | None:
+def probe_proxy(proxy_url: str) -> tuple[str | None, int, str]:
     """
     Test if a proxy can reach the iPubers API without sending any credentials.
-    Returns (proxy_url, latency_ms) if reachable and not geo-blocked (HTTP 403/5xx).
+    Returns (proxy_url_or_None, latency_ms, reason).
     """
     t0 = time.monotonic()
     try:
-        with make_client(proxy_url, connect_timeout_sec=6) as client:
+        with make_client(proxy_url, connect_timeout_sec=8) as client:
             with client.get(
                 f"{BASE_URL}/Alokasi/suggest",
                 headers=BASE_HEADERS,
-                timeout=timedelta(seconds=8),
+                timeout=timedelta(seconds=10),
             ) as resp:
-                # 401/400/200/404 means we reached the real iPubers API (not blocked by WAF 403)
-                if resp.status_code in (200, 400, 401, 404, 405):
+                code = get_status_int(resp)
+                # 401/400/200/404/405 means we reached the real iPubers API (not WAF 403 or proxy auth 407)
+                if 200 <= code < 500 and code not in (403, 407):
                     latency_ms = int((time.monotonic() - t0) * 1000)
-                    return proxy_url, latency_ms
-    except Exception:
-        return None
-    return None
+                    return proxy_url, latency_ms, f"HTTP {code}"
+                return None, 0, f"HTTP {code}"
+    except Exception as e:
+        return None, 0, type(e).__name__
 
 
 def find_working_indonesia_proxy(max_candidates: int, status_box) -> tuple[str, int]:
@@ -108,9 +117,9 @@ def find_working_indonesia_proxy(max_candidates: int, status_box) -> tuple[str, 
     cached = st.session_state.get("last_working_proxy")
     if cached:
         status_box.write("Mengecek proxy Indonesia terakhir yang aktif...")
-        hit = probe_proxy(cached)
-        if hit:
-            return hit
+        hit_url, latency_ms, _ = probe_proxy(cached)
+        if hit_url:
+            return hit_url, latency_ms
         st.session_state.pop("last_working_proxy", None)
 
     status_box.write("Mengambil daftar proxy Indonesia aktif...")
@@ -118,25 +127,29 @@ def find_working_indonesia_proxy(max_candidates: int, status_box) -> tuple[str, 
     if not proxies:
         raise RuntimeError("Gagal mengambil daftar proxy Indonesia. Coba lagi beberapa saat.")
 
-    sample = proxies[:max_candidates]
+    # Pick a fresh random sample on each click so retries test different proxies
+    sample = random.sample(proxies, min(max_candidates, len(proxies)))
     status_box.write(
         f"Ditemukan {len(proxies)} proxy Indonesia. Mengecek {len(sample)} proxy secara paralel (tanpa kirim login)..."
     )
 
+    reasons: Counter[str] = Counter()
     executor = ThreadPoolExecutor(max_workers=min(12, len(sample)))
     futures = [executor.submit(probe_proxy, p) for p in sample]
     try:
         for fut in as_completed(futures):
-            result = fut.result()
-            if result is not None:
-                proxy_url, latency_ms = result
-                st.session_state["last_working_proxy"] = proxy_url
-                return proxy_url, latency_ms
+            hit_url, latency_ms, reason = fut.result()
+            if hit_url is not None:
+                st.session_state["last_working_proxy"] = hit_url
+                return hit_url, latency_ms
+            reasons[reason] += 1
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
 
+    summary = ", ".join(f"{k}: {v}" for k, v in reasons.most_common(4))
     raise RuntimeError(
-        f"Tidak ada proxy Indonesia yang aktif dari {len(sample)} percobaan. Klik ulang untuk mencoba daftar proxy lain."
+        f"Tidak ada proxy Indonesia yang aktif dari {len(sample)} percobaan ({summary}). "
+        "Klik ulang untuk mencoba batch proxy lain."
     )
 
 
@@ -175,7 +188,7 @@ def login(client: Client, username: str, password: str) -> tuple[str, str]:
             raise RuntimeError(body.get("statusDesc") or "Login gagal. Cek username/password.")
 
         resp.raise_for_status()
-        raise RuntimeError(f"Respon login tidak dikenali (HTTP {resp.status_code}).")
+        raise RuntimeError(f"Respon login tidak dikenali (HTTP {get_status_int(resp)}).")
 
 
 def get_nik_prefixes(client: Client, headers: dict) -> tuple[list[str], int]:
@@ -315,8 +328,9 @@ def run_export(
         if "://" not in selected_proxy:
             selected_proxy = f"http://{selected_proxy}"
         status_box.write("Mengecek koneksi proxy kustom...")
-        if not probe_proxy(selected_proxy):
-            raise RuntimeError("Proxy kustom tidak dapat menjangkau server iPubers.")
+        hit_url, _, reason = probe_proxy(selected_proxy)
+        if not hit_url:
+            raise RuntimeError(f"Proxy kustom gagal menjangkau iPubers ({reason}).")
     else:
         selected_proxy, latency_ms = find_working_indonesia_proxy(max_candidates, status_box)
         status_box.write(f"Proxy Indonesia aktif ditemukan ({latency_ms} ms).")
@@ -329,7 +343,6 @@ def run_export(
             grouped = fetch_all(client, token, tahun, status_box)
             return nama_kios, grouped
     except Exception:
-        # Clear cached proxy if it dropped mid-session so next attempt picks a fresh one
         if proxy_mode == "Auto Proxy Indonesia (Gratis)":
             st.session_state.pop("last_working_proxy", None)
         raise
