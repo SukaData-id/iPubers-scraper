@@ -127,7 +127,6 @@ def find_working_indonesia_proxy(max_candidates: int, status_box) -> tuple[str, 
     if not proxies:
         raise RuntimeError("Gagal mengambil daftar proxy Indonesia. Coba lagi beberapa saat.")
 
-    # Pick a fresh random sample on each click so retries test different proxies
     sample = random.sample(proxies, min(max_candidates, len(proxies)))
     status_box.write(
         f"Ditemukan {len(proxies)} proxy Indonesia. Mengecek {len(sample)} proxy secara paralel (tanpa kirim login)..."
@@ -378,6 +377,7 @@ with st.form("login_form"):
     submitted = st.form_submit_button("Ambil Data & Buat Excel", use_container_width=True)
 
 if submitted:
+    st.session_state.pop("last_export", None)
     if not username.strip() or not password:
         st.error("Username dan password wajib diisi.")
     else:
@@ -397,18 +397,25 @@ if submitted:
                     status.update(label="Tidak ada data ditemukan.", state="error")
                 else:
                     excel_bytes = build_excel_bytes(grouped)
-                    status.update(label=f"Selesai! ({nama_kios})", state="complete")
-
                     summary = ", ".join(f"{k}: {len(v)} baris" for k, v in grouped.items())
-                    st.success(f"Data siap diunduh — {summary}")
-
                     safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in username.strip())
-                    st.download_button(
-                        label="⬇️ Download Excel (.xlsx)",
-                        data=excel_bytes,
-                        file_name=f"alokasi_ipubers_{safe_name}_{int(tahun)}.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        use_container_width=True,
-                    )
+                    st.session_state["last_export"] = {
+                        "nama_kios": nama_kios,
+                        "summary": summary,
+                        "excel_bytes": excel_bytes,
+                        "file_name": f"alokasi_ipubers_{safe_name}_{int(tahun)}.xlsx",
+                    }
+                    status.update(label=f"Selesai! ({nama_kios})", state="complete", expanded=False)
         except Exception as e:
             st.error(f"Gagal mengambil data: {e}")
+
+if "last_export" in st.session_state:
+    exp = st.session_state["last_export"]
+    st.success(f"Data siap diunduh ({exp['nama_kios']}) — {exp['summary']}")
+    st.download_button(
+        label="⬇️ Download Excel (.xlsx)",
+        data=exp["excel_bytes"],
+        file_name=exp["file_name"],
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
